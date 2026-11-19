@@ -7,6 +7,7 @@ import {
   INTERVALO_MIN_MS,
   MAX_PROPIEDADES_VISTA,
   reiniciarLimitador,
+  sincronizarRespaldo,
   sincronizarSiConfigurado,
   sincronizarVistaCentral,
 } from "./vistaCentral"
@@ -132,6 +133,89 @@ describe("sincronizarVistaCentral", () => {
     for (const prohibida of ["descripcion", "direccion", "publicador", "latitud", "longitud", "imagenes"]) {
       expect(nombres).not.toContain(prohibida)
     }
+  })
+})
+
+describe("sincronizarRespaldo (función programada)", () => {
+  const marcarSync = (hora: string) =>
+    central.query(
+      "INSERT INTO central.sync_estado (app, ultima_sync) VALUES ('scraper', $1) ON CONFLICT (app) DO UPDATE SET ultima_sync = EXCLUDED.ultima_sync",
+      [hora],
+    )
+  const horaSync = async () => ((await central.query("SELECT ultima_sync FROM central.sync_estado WHERE app = 'scraper'")).rows[0] as any)?.ultima_sync as Date | undefined
+  // `ultima_vista_en` vale now() por defecto: se iguala a creado_en para que las fechas de estas pruebas sean exactas.
+  const insertarFijo = async (id: string, portal: string, operacion: string, creado: string) => {
+    await insertar(id, portal, operacion, creado)
+    await origen.query("UPDATE public.propiedades SET ultima_vista_en = creado_en WHERE id = $1", [id])
+  }
+  const filas = async () => ((await central.query("SELECT count(*)::int AS n FROM central.scraper_propiedades")).rows[0] as any).n as number
+
+  it("no hace nada sin CENTRAL_DATABASE_URL", async () => {
+    await insertar("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    expect(await sincronizarRespaldo(dbOrigen, {})).toBe("desactivada")
+    expect(await filas()).toBe(0)
+  })
+
+  it("si nunca se sincronizó y hay avisos, los copia", async () => {
+    await insertar("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: dbCentral })).toBe("sincronizada")
+    expect(await filas()).toBe(1)
+    expect(await horaSync()).toBeInstanceOf(Date)
+  })
+
+  it("recupera la cola: si hubo actividad después de la última sincronización, sincroniza", async () => {
+    await insertarFijo("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    await sincronizarVistaCentral(dbOrigen, dbCentral)
+    await marcarSync("2026-06-01T10:00:00Z")
+    await insertarFijo("urbania:2", "urbania", "VENTA", "2026-06-01T10:00:50Z") // llegó 50 s después: el límite de 1/min lo dejó fuera
+    expect(await filas()).toBe(1)
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: dbCentral })).toBe("sincronizada")
+    expect(await filas()).toBe(2)
+    expect((await horaSync())!.getTime()).toBeGreaterThan(new Date("2026-06-01T10:00:00Z").getTime())
+  })
+
+  it("una ficha refrescada (ultima_vista_en) también cuenta como actividad pendiente", async () => {
+    await insertarFijo("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    await sincronizarVistaCentral(dbOrigen, dbCentral)
+    await marcarSync("2026-06-01T10:00:00Z")
+    await origen.query("UPDATE public.propiedades SET ultima_vista_en = '2026-06-02T08:00:00Z' WHERE id = 'urbania:1'")
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: dbCentral })).toBe("sincronizada")
+  })
+
+  it("si no hay nada nuevo, no sincroniza y NO toca la hora (así un scraper detenido se nota)", async () => {
+    await insertarFijo("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    await sincronizarVistaCentral(dbOrigen, dbCentral)
+    await marcarSync("2026-06-01T10:00:00Z")
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: dbCentral })).toBe("al_dia")
+    expect((await horaSync())!.toISOString()).toBe("2026-06-01T10:00:00.000Z")
+  })
+
+  it("con la app vacía no hay nada que copiar", async () => {
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: dbCentral })).toBe("al_dia")
+    expect(await horaSync()).toBeUndefined()
+  })
+
+  it("si la base central falla, no lanza y no filtra la conexión", async () => {
+    await insertar("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    const aviso = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const rota = { query: async () => { throw new Error("connection refused postgres://u:secreto@host/db") } }
+    await expect(sincronizarRespaldo(dbOrigen, {}, { central: rota as never })).resolves.toBe("fallo")
+    expect(JSON.stringify(aviso.mock.calls)).not.toContain("secreto")
+    aviso.mockRestore()
+  })
+
+  it("si la base central no responde, se rinde al pasar el tiempo máximo", async () => {
+    await insertar("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    const aviso = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const colgada = { query: (text: string) => (/sync_estado/.test(text) ? Promise.resolve([]) : new Promise<never>(() => {})) }
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: colgada as never, tiempoMax: 25 })).toBe("fallo")
+    aviso.mockRestore()
+  })
+
+  it("no interfiere con el límite de la sincronización normal", async () => {
+    await insertar("urbania:1", "urbania", "VENTA", "2026-01-01T10:00:00Z")
+    expect(await sincronizarRespaldo(dbOrigen, {}, { central: dbCentral })).toBe("sincronizada")
+    expect(await sincronizarSiConfigurado(dbOrigen, {}, { central: dbCentral })).toBe(true)
   })
 })
 

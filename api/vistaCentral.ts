@@ -88,6 +88,29 @@ export async function sincronizarVistaCentral(origen: Db, central: Db): Promise<
   return { propiedades: propiedades.length, resumenes: resumen.length }
 }
 
+/** Conexión HTTP a la base central. */
+function crearCentral(url: string): Db {
+  const sql = neon(url)
+  return { query: async (text, params = []) => (await sql.query(text, params)) as never }
+}
+
+/** Resuelve con `promesa` o rechaza si pasan `ms` milisegundos. */
+async function conTiempo<T>(promesa: Promise<T>, ms: number): Promise<T> {
+  let temporizador: ReturnType<typeof setTimeout> | undefined
+  const limite = new Promise<never>((_, rechazar) => {
+    temporizador = setTimeout(() => rechazar(new Error("tiempo agotado")), ms)
+  })
+  try {
+    return await Promise.race([promesa, limite])
+  } finally {
+    clearTimeout(temporizador)
+  }
+}
+
+/** Solo el mensaje y sin cadenas de conexión: nunca credenciales en los registros. */
+const mensajeSeguro = (err: unknown) =>
+  err instanceof Error ? err.message.replace(/postgres(ql)?:\/\/\S+/gi, "[conexión]") : "error"
+
 let ultimaSync = 0
 
 /** Solo para pruebas. */
@@ -112,28 +135,50 @@ export async function sincronizarSiConfigurado(
   ultimaSync = ahora
 
   try {
-    const central: Db =
-      opciones.central ??
-      (() => {
-        const sql = neon(url as string)
-        return { query: async (text, params = []) => (await sql.query(text, params)) as never }
-      })()
-
-    let temporizador: ReturnType<typeof setTimeout> | undefined
-    const limite = new Promise<never>((_, rechazar) => {
-      temporizador = setTimeout(() => rechazar(new Error("tiempo agotado")), TIEMPO_MAX_MS)
-    })
-    try {
-      await Promise.race([sincronizarVistaCentral(origen, central), limite])
-    } finally {
-      clearTimeout(temporizador)
-    }
+    const central: Db = opciones.central ?? crearCentral(url as string)
+    await conTiempo(sincronizarVistaCentral(origen, central), TIEMPO_MAX_MS)
     return true
   } catch (err) {
     ultimaSync = 0 // que el siguiente lote reintente
-    // Solo el mensaje y sin cadenas de conexión: nunca credenciales en los registros.
-    const mensaje = err instanceof Error ? err.message.replace(/postgres(ql)?:\/\/\S+/gi, "[conexión]") : "error"
-    console.warn("vista central: no se pudo sincronizar:", mensaje)
+    console.warn("vista central: no se pudo sincronizar:", mensajeSeguro(err))
     return false
+  }
+}
+
+/** Tiempo máximo del respaldo: corre en una función programada, fuera de una petición, así que puede esperar más. */
+export const TIEMPO_MAX_RESPALDO_MS = 20_000
+
+export type ResultadoRespaldo = "desactivada" | "al_dia" | "sincronizada" | "fallo"
+
+/**
+ * Respaldo de la sincronización, para la función programada (`scraper-watchdog`, cada 6 h).
+ *
+ * La sincronización normal se limita a una por minuto, así que el último lote de una ingesta puede quedar sin copiar. Esto lo
+ * pone al día: copia solo si hay actividad en la app posterior a la última sincronización. Así `sync_estado.ultima_sync` sigue
+ * diciendo la verdad (si el scraper dejara de cargar avisos, no se refrescaría y la vigilancia lo notaría).
+ * No lanza nunca.
+ */
+export async function sincronizarRespaldo(
+  origen: Db,
+  env: { CENTRAL_DATABASE_URL?: string },
+  opciones: { central?: Db; tiempoMax?: number } = {},
+): Promise<ResultadoRespaldo> {
+  const url = env.CENTRAL_DATABASE_URL
+  if (!url && !opciones.central) return "desactivada"
+  try {
+    const central: Db = opciones.central ?? crearCentral(url as string)
+    const [propia] = await origen.query<{ ultimo: string | null }>(
+      `SELECT GREATEST(MAX(creado_en), MAX(ultima_vista_en)) AS ultimo FROM public.propiedades`,
+    )
+    if (!propia?.ultimo) return "al_dia" // nada que copiar
+    const [estado] = await central.query<{ ultima_sync: string | null }>(
+      `SELECT ultima_sync FROM central.sync_estado WHERE app = 'scraper'`,
+    )
+    if (estado?.ultima_sync && new Date(propia.ultimo).getTime() <= new Date(estado.ultima_sync).getTime()) return "al_dia"
+    await conTiempo(sincronizarVistaCentral(origen, central), opciones.tiempoMax ?? TIEMPO_MAX_RESPALDO_MS)
+    return "sincronizada"
+  } catch (err) {
+    console.warn("vista central: el respaldo no pudo sincronizar:", mensajeSeguro(err))
+    return "fallo"
   }
 }
