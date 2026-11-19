@@ -4,7 +4,8 @@ import { PGlite } from "@electric-sql/pglite"
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto"
 import { beforeAll, describe, expect, it } from "vitest"
 import { tipoCanonico } from "../shared/ubicacion"
-import { coordenadasDePeru, decodificarEntidades, fotoGrande, guardarAvisos, limpiarDescripcion, normalizarAviso, precioInverosimil, usdCoherente, type Aviso } from "./ingest"
+import { alquilerPorM2, coordenadasDePeru, decodificarEntidades, fotoGrande, guardarAvisos, limpiarDescripcion, normalizarAviso, precioInverosimil, usdCoherente, type Aviso } from "./ingest"
+import { DEFAULT_USD_TO_PEN_RATE } from "../shared/constants"
 
 const root = path.resolve(import.meta.dirname, "..")
 let pg: PGlite
@@ -256,6 +257,57 @@ describe("datos que no cuadran", () => {
     expect(fila.precio).toBe(0)
     expect(fila.precio_usd).toBe(0)
     expect(normalizarAviso({ ...base, precio: 375000, area: "85 m2" })!.precio).toBe(375000)
+  })
+})
+
+describe("alquiler de oficinas, locales y galpones publicado por m²", () => {
+  const oficina: Aviso = { ...base, operacion: "ALQUILER", inmueble: "Oficina", titulo: "Alquiler de oficina en San Isidro", precio: 46, moneda: "PEN", area: "1500 m2" }
+  const usd = (pen: number) => Math.round((pen / DEFAULT_USD_TO_PEN_RATE) * 100) / 100
+
+  it("reconoce el caso: tipo comercial, área razonable y «alquiler» imposible como total mensual", () => {
+    expect(alquilerPorM2("ALQUILER", "Oficina", 12, 92)).toBe(true) // S/ 41 por m², caso real
+    expect(alquilerPorM2("ALQUILER", "Local comercial", 31, 172)).toBe(true)
+    expect(alquilerPorM2("ALQUILER", "Local industrial", 6, 1000)).toBe(true)
+    expect(alquilerPorM2("ALQUILER", "Oficina", 79.99, 100)).toBe(true)
+    expect(alquilerPorM2("ALQUILER", "Oficina", 80, 100)).toBe(false) // el límite es estricto
+    expect(alquilerPorM2("ALQUILER", "Oficina", 1300, 90)).toBe(false) // alquiler normal
+    expect(alquilerPorM2("ALQUILER", "Oficina", 12, 30)).toBe(true)
+    expect(alquilerPorM2("ALQUILER", "Oficina", 12, 29.9)).toBe(false) // área muy pequeña: no se arriesga
+    expect(alquilerPorM2("ALQUILER", "Oficina", 12, undefined)).toBe(false) // sin área no hay con qué multiplicar
+    expect(alquilerPorM2("ALQUILER", "Oficina", 0, 92)).toBe(false) // sin precio
+    expect(alquilerPorM2("ALQUILER", "Departamento", 12, 92)).toBe(false) // otros tipos no se tocan
+    expect(alquilerPorM2("ALQUILER", "Habitación", 8, 20)).toBe(false)
+    expect(alquilerPorM2("VENTA", "Oficina", 12, 92)).toBe(false) // solo alquileres
+  })
+
+  it("guarda el total mensual (precio × área) en soles y en dólares", () => {
+    const f = normalizarAviso(oficina)!
+    expect(f.precio).toBe(69000)
+    expect(f.precio_usd).toBe(usd(69000))
+    expect(f.moneda).toBe("PEN")
+    expect(f.area).toBe("1500 m2")
+    const enDolares = normalizarAviso({ ...oficina, precio: 15, moneda: "USD", area: "200 m2" })!
+    expect(enDolares.precio).toBe(3000)
+    expect(enDolares.precio_usd).toBe(3000)
+    expect(normalizarAviso({ ...oficina, precio: 41, area: "92.50 m2" })!.precio).toBe(3792.5)
+  })
+
+  it("no toca un alquiler normal ni otros tipos de inmueble", () => {
+    expect(normalizarAviso({ ...oficina, precio: 6000, area: "92 m2" })!.precio).toBe(6000)
+    // (el título también cuenta para deducir el tipo, por eso se cambia)
+    expect(normalizarAviso({ ...oficina, inmueble: "Departamento", titulo: "Departamento amoblado en San Isidro", precio: 41, area: "92 m2" })!.precio).toBe(41)
+    expect(normalizarAviso({ ...oficina, operacion: "VENTA", precio: 41000, area: "92 m2" })!.precio).toBe(41000)
+    expect(normalizarAviso({ ...oficina, area: undefined })!.precio).toBe(46) // sin área se deja como llegó
+  })
+
+  it("si el total sigue siendo absurdo, se descarta como cualquier precio inverosímil", () => {
+    const f = normalizarAviso({ ...oficina, precio: 70, moneda: "USD", area: "3000 m2" })! // US$ 210 mil al mes
+    expect(f.precio).toBe(0)
+    expect(f.precio_usd).toBe(0)
+  })
+
+  it("es estable: el mismo aviso da siempre el mismo precio", () => {
+    expect(normalizarAviso(oficina)!.precio).toBe(normalizarAviso({ ...oficina })!.precio)
   })
 })
 

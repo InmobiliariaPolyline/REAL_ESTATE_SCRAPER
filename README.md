@@ -217,6 +217,9 @@ de Netlify tendrían que llamarse con un planificador externo.
   Detalle en [`docs/SCRAPER_PROPIO.md`](docs/SCRAPER_PROPIO.md).
 - **Datos absurdos se descartan:** precios con error de tipeo, áreas imposibles y coordenadas fuera del Perú se guardan
   vacíos para no distorsionar medianas ni comparaciones.
+- **Alquileres «por m²» se convierten al total mensual:** los portales publican las oficinas, locales y galpones en alquiler por m²
+  (un aviso de 92 m² a S/ 41 es S/ 41 el m²). Si el tipo es comercial, el área es de 30 m² o más y el «alquiler» es menor a US$ 80,
+  se guarda precio × área. Un departamento o un alquiler normal no se toca.
 
 Modelo completo y reglas para quien escriba avisos: [`docs/INGESTA.md`](docs/INGESTA.md).
 

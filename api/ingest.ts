@@ -170,6 +170,18 @@ export function precioInverosimil(operacion: "VENTA" | "ALQUILER", usd: number, 
   return usd > 200_000
 }
 
+/**
+ * Los portales anuncian los alquileres de oficinas, locales y galpones «por m²»: un aviso de 92 m² a S/ 41 es S/ 41 el m², no
+ * S/ 41 al mes. Guardado así, el alquiler parece de US$ 12 y distorsiona promedios, orden y comparaciones. Se reconoce cuando el
+ * tipo suele publicarse por m², hay un área razonable y el «alquiler» es imposible como total mensual (menos de US$ 80).
+ */
+export const TIPOS_ALQUILER_POR_M2 = ["Oficina", "Local comercial", "Local industrial"]
+export const USD_MINIMO_ALQUILER_TOTAL = 80
+export const AREA_MINIMA_POR_M2 = 30
+export function alquilerPorM2(operacion: "VENTA" | "ALQUILER", inmueble: string, usd: number, areaM2: number | undefined): boolean {
+  return operacion === "ALQUILER" && TIPOS_ALQUILER_POR_M2.includes(inmueble) && usd > 0 && usd < USD_MINIMO_ALQUILER_TOTAL && !!areaM2 && areaM2 >= AREA_MINIMA_POR_M2
+}
+
 const areaEnM2 = (area: string | undefined) => {
   const n = Number(/^\s*(\d+(?:[.,]\d+)?)/.exec(area ?? "")?.[1]?.replace(",", "."))
   return Number.isFinite(n) && n > 0 ? n : undefined
@@ -202,8 +214,16 @@ export function normalizarAviso(
   let precioUsd = resumen ? 0 : usdCoherente(money(aviso.precio), moneda, money(aviso.precioUsd), usdToPen)
   if (!precioUsd && precio) precioUsd = moneda === "USD" ? precio : precio / usdToPen
 
+  const areaM2 = areaEnM2(resumen?.area ?? aviso.area)
   let precioFinal = precio
-  if (precioInverosimil(aviso.operacion, precioUsd, areaEnM2(resumen?.area ?? aviso.area))) {
+  // Alquiler publicado por m²: se guarda el total mensual (precio × área), que es lo que el resto del sistema espera.
+  if (alquilerPorM2(aviso.operacion, inmueble, precioUsd, areaM2)) {
+    const m2 = areaM2 as number
+    precioFinal = Math.round(precio * m2 * 100) / 100
+    precioUsd = precioUsd * m2
+    precioMax = precioMax ? Math.round(precioMax * m2 * 100) / 100 : 0
+  }
+  if (precioInverosimil(aviso.operacion, precioUsd, areaM2)) {
     precioFinal = 0
     precioUsd = 0
     precioMax = 0
